@@ -1,63 +1,72 @@
-# セットアップガイド
+# セットアップガイド（Supabase版）
 
-## 手順1: Google Cloud サービスアカウント作成
+## 手順1: Supabaseプロジェクト作成
 
-1. https://console.cloud.google.com/ にアクセス
-2. 新しいプロジェクトを作成（名前: mystery-shopper）
-3. 「APIとサービス」→「ライブラリ」で以下を有効化:
-   - Google Sheets API
-   - Google Drive API
-4. 「APIとサービス」→「認証情報」→「認証情報を作成」→「サービスアカウント」
-5. サービスアカウント名: mystery-shopper
-6. 作成したサービスアカウントをクリック →「鍵」タブ →「鍵を追加」→「JSON」
-7. JSONファイルがダウンロードされる → この中身を後で使います
+1. https://supabase.com/ にアクセス
+2. 「Start your project」→ GitHubアカウントでサインアップ（無料）
+3. 「New project」をクリック
+4. プロジェクト名: mystery-shopper
+5. データベースパスワード: 任意（メモしておく）
+6. Region: Northeast Asia (Tokyo)
+7. 「Create new project」をクリック
 
-## 手順2: Google スプレッドシート作成
+## 手順2: テーブル作成
 
-1. https://docs.google.com/spreadsheets/ で新規スプレッドシートを作成
-2. スプレッドシートのURLからIDをコピー:
-   - URL例: `https://docs.google.com/spreadsheets/d/xxxxxx/edit`
-   - `xxxxxx` の部分がスプレッドシートID
-3. スプレッドシートを、手順1で作成したサービスアカウントのメールアドレスと共有
-   - メールアドレスは: `mystery-shopper@プロジェクトID.iam.gserviceaccount.com`
-   - 権限: 編集者
+1. 左メニュー「SQL Editor」をクリック
+2. 以下のSQLをコピー＆ペーストして「Run」:
 
-## 手順3: ローカルで動作確認（任意）
+```sql
+CREATE TABLE projects (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    start_date DATE NOT NULL,
+    mid_report_date DATE NOT NULL,
+    end_date DATE NOT NULL,
+    reward INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    cancellation_deadline DATE,
+    cancellation_target TEXT,
+    cancellation_done BOOLEAN DEFAULT FALSE,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- 誰でもアクセスできるようにする（個人ツールなので）
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "Allow all" ON projects FOR ALL USING (true) WITH CHECK (true);
+```
+
+## 手順3: APIキーを取得
+
+1. 左メニュー「Project Settings」→「API」
+2. 以下の2つをメモ:
+   - **Project URL**: `https://xxxxxx.supabase.co`
+   - **anon public key**: `eyJhbG...` で始まる長い文字列
+
+## 手順4: Streamlit Cloudにデプロイ
+
+1. https://share.streamlit.io/ にアクセス
+2. GitHubアカウントでログイン
+3. 「New app」→ リポジトリ: mystery-shopper → ブランチ: master → ファイル: app.py
+4. 「Advanced settings」→「Secrets」に以下を入力:
+
+```toml
+SUPABASE_URL = "https://xxxxxx.supabase.co"
+SUPABASE_KEY = "eyJhbG..."
+```
+
+5. 「Deploy!」をクリック
+
+## ローカルテスト（任意）
 
 `.streamlit/secrets.toml` を作成:
 
 ```toml
-spreadsheet_id = "あなたのスプレッドシートID"
-gcp_service_account = '{"type":"service_account","project_id":"...","private_key_id":"...","private_key":"-----BEGIN PRIVATE KEY-----\\n...\\n-----END PRIVATE KEY-----\\n","client_email":"...","client_id":"...","auth_uri":"...","token_uri":"...","auth_provider_x509_cert_url":"...","client_x509_cert_url":"..."}'
+SUPABASE_URL = "https://xxxxxx.supabase.co"
+SUPABASE_KEY = "eyJhbG..."
 ```
-
-※ JSONの中身を1行にして、シングルクォートで囲む
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
-
-## 手順4: GitHubにプッシュ
-
-```bash
-gh auth login
-gh repo create mystery-shopper --public --source=. --remote=origin --push
-```
-
-## 手順5: Streamlit Community Cloud にデプロイ
-
-1. https://share.streamlit.io/ にアクセス
-2. GitHubアカウントでログイン
-3. 「New app」をクリック
-4. リポジトリ: あなたのGitHubユーザー名/mystery-shopper
-5. ブランチ: master
-6. メインファイル: app.py
-7. 「Advanced settings」→「Secrets」に以下を入力:
-
-```toml
-spreadsheet_id = "あなたのスプレッドシートID"
-gcp_service_account = '手順1でダウンロードしたJSONの中身を1行にしたもの'
-```
-
-8. 「Deploy!」をクリック

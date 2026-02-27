@@ -1,10 +1,8 @@
 import streamlit as st
-import gspread
-from google.oauth2.service_account import Credentials
+from supabase import create_client
 import pandas as pd
 import plotly.express as px
 from datetime import datetime, date, timedelta
-import json
 
 # ─── ページ設定 ───
 st.set_page_config(
@@ -53,90 +51,54 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# ─── Google Sheets 接続 ───
+# ─── Supabase 接続 ───
 @st.cache_resource
-def get_gspread_client():
-    """Google Sheets APIクライアントを取得"""
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    creds_dict = json.loads(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
-    return gspread.authorize(creds)
-
-
-def get_worksheet():
-    """スプレッドシートのワークシートを取得"""
-    client = get_gspread_client()
-    sheet = client.open_by_key(st.secrets["spreadsheet_id"])
-    try:
-        ws = sheet.worksheet("projects")
-    except gspread.exceptions.WorksheetNotFound:
-        ws = sheet.add_worksheet(title="projects", rows=1000, cols=15)
-        ws.append_row([
-            "id", "user", "title", "startDate", "midReportDate",
-            "endDate", "reward", "status", "cancellationDeadline",
-            "cancellationTarget", "cancellationDone", "createdAt"
-        ])
-    return ws
+def get_supabase():
+    """Supabaseクライアントを取得"""
+    url = st.secrets["SUPABASE_URL"]
+    key = st.secrets["SUPABASE_KEY"]
+    return create_client(url, key)
 
 
 def load_projects(username):
     """指定ユーザーの案件を読み込む"""
-    ws = get_worksheet()
-    records = ws.get_all_records()
-    df = pd.DataFrame(records)
-    if df.empty:
-        return df
-    df = df[df["user"] == username].copy()
-    # 型変換
+    sb = get_supabase()
+    res = sb.table("projects").select("*").eq("user_name", username).execute()
+    df = pd.DataFrame(res.data) if res.data else pd.DataFrame()
     if not df.empty:
         df["reward"] = pd.to_numeric(df["reward"], errors="coerce").fillna(0).astype(int)
-        df["cancellationDone"] = df["cancellationDone"].astype(str).str.lower() == "true"
+        df["cancellation_done"] = df["cancellation_done"].fillna(False).astype(bool)
     return df
 
 
 def add_project(username, project_data):
     """案件を追加"""
-    ws = get_worksheet()
-    row = [
-        project_data["id"],
-        username,
-        project_data["title"],
-        project_data["startDate"],
-        project_data["midReportDate"],
-        project_data["endDate"],
-        project_data["reward"],
-        "active",
-        project_data.get("cancellationDeadline", ""),
-        project_data.get("cancellationTarget", ""),
-        "FALSE",
-        datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    ]
-    ws.append_row(row, value_input_option="USER_ENTERED")
+    sb = get_supabase()
+    row = {
+        "user_name": username,
+        "title": project_data["title"],
+        "start_date": project_data["startDate"],
+        "mid_report_date": project_data["midReportDate"],
+        "end_date": project_data["endDate"],
+        "reward": project_data["reward"],
+        "status": "active",
+        "cancellation_deadline": project_data.get("cancellationDeadline") or None,
+        "cancellation_target": project_data.get("cancellationTarget") or None,
+        "cancellation_done": False,
+    }
+    sb.table("projects").insert(row).execute()
 
 
 def update_project_status(project_id, new_status):
     """案件のステータスを更新"""
-    ws = get_worksheet()
-    records = ws.get_all_records()
-    for i, rec in enumerate(records):
-        if str(rec["id"]) == str(project_id):
-            row_num = i + 2  # ヘッダー行 + 0-indexed
-            ws.update_cell(row_num, 8, new_status)  # status列 = 8番目
-            break
+    sb = get_supabase()
+    sb.table("projects").update({"status": new_status}).eq("id", project_id).execute()
 
 
 def update_cancellation_done(project_id):
     """解約完了フラグを更新"""
-    ws = get_worksheet()
-    records = ws.get_all_records()
-    for i, rec in enumerate(records):
-        if str(rec["id"]) == str(project_id):
-            row_num = i + 2
-            ws.update_cell(row_num, 11, "TRUE")  # cancellationDone列 = 11番目
-            break
+    sb = get_supabase()
+    sb.table("projects").update({"cancellation_done": True}).eq("id", project_id).execute()
 
 
 def show_confetti():
@@ -200,7 +162,7 @@ with tab1:
         df = load_projects(username)
     except Exception as e:
         st.error(f"データ読み込みエラー: {e}")
-        st.info("Google Sheetsの接続設定を確認してください。")
+        st.info("Supabaseの接続設定を確認してください。")
         st.stop()
 
     active = df[df["status"] == "active"] if not df.empty else pd.DataFrame()
@@ -214,18 +176,17 @@ with tab1:
         </div>
         """, unsafe_allow_html=True)
     else:
-        # 期限が近い順にソート
         today = date.today()
         active = active.copy()
 
         def sort_key(row):
             """解約期限 > 終了日の順で近い日付を優先"""
             dates = []
-            for col in ["cancellationDeadline", "endDate"]:
-                val = str(row[col]).strip()
-                if val and val != "":
+            for col in ["cancellation_deadline", "end_date"]:
+                val = str(row.get(col, "")).strip()
+                if val and val not in ("", "None", "NaT"):
                     try:
-                        d = datetime.strptime(val, "%Y-%m-%d").date()
+                        d = datetime.strptime(val[:10], "%Y-%m-%d").date()
                         dates.append(d)
                     except ValueError:
                         pass
@@ -233,95 +194,93 @@ with tab1:
 
         active = active.iloc[active.apply(sort_key, axis=1).argsort()]
 
-        for idx, row in active.iterrows():
+        for _, row in active.iterrows():
+            pid = row["id"]
+
             # 解約期限チェック
             is_cancel_warning = False
             cancel_days_left = None
-            if row["cancellationDeadline"] and str(row["cancellationDeadline"]).strip():
+            cancel_dl = str(row.get("cancellation_deadline", "")).strip()
+            if cancel_dl and cancel_dl not in ("", "None", "NaT"):
                 try:
-                    cancel_date = datetime.strptime(str(row["cancellationDeadline"]), "%Y-%m-%d").date()
+                    cancel_date = datetime.strptime(cancel_dl[:10], "%Y-%m-%d").date()
                     cancel_days_left = (cancel_date - today).days
-                    if cancel_days_left <= 3 and not row["cancellationDone"]:
+                    if cancel_days_left <= 3 and not row.get("cancellation_done", False):
                         is_cancel_warning = True
                 except ValueError:
                     pass
 
-            # カードスタイル
             card_class = "warning-card" if is_cancel_warning else "active-card"
 
             with st.container():
                 st.markdown(f'<div class="{card_class}">', unsafe_allow_html=True)
-
                 col1, col2 = st.columns([3, 1])
 
                 with col1:
                     st.subheader(row["title"])
 
-                    # 警告バナー
                     if is_cancel_warning:
                         if cancel_days_left < 0:
                             st.error(f"⚠️ 解約期限を過ぎています！（{abs(cancel_days_left)}日超過）")
                         elif cancel_days_left == 0:
                             st.error("⚠️ 解約期限は今日です！")
                         else:
-                            st.warning(f"⚠️ 解約期限まであと{cancel_days_left}日（{row['cancellationTarget']}）")
+                            st.warning(f"⚠️ 解約期限まであと{cancel_days_left}日（{row.get('cancellation_target', '')}）")
 
-                    # 日程情報
-                    dates_md = f"📅 開始: {row['startDate']}　|　中間報告: {row['midReportDate']}　|　終了: {row['endDate']}"
-                    st.caption(dates_md)
-
-                    # 報酬
+                    st.caption(
+                        f"📅 開始: {str(row.get('start_date', ''))[:10]}　|　"
+                        f"中間報告: {str(row.get('mid_report_date', ''))[:10]}　|　"
+                        f"終了: {str(row.get('end_date', ''))[:10]}"
+                    )
                     st.markdown(f"💰 報酬: **¥{int(row['reward']):,}**")
 
-                    # 解約情報
-                    if row["cancellationDeadline"] and str(row["cancellationDeadline"]).strip():
-                        cancel_status = "✅ 解約済み" if row["cancellationDone"] else "❌ 未解約"
-                        st.caption(f"🔄 解約期限: {row['cancellationDeadline']}（{row['cancellationTarget']}）{cancel_status}")
+                    if cancel_dl and cancel_dl not in ("", "None", "NaT"):
+                        cancel_status = "✅ 解約済み" if row.get("cancellation_done") else "❌ 未解約"
+                        st.caption(
+                            f"🔄 解約期限: {cancel_dl[:10]}"
+                            f"（{row.get('cancellation_target', '')}）{cancel_status}"
+                        )
 
                 with col2:
-                    st.write("")  # スペーサー
-                    # 完了ボタン
-                    if st.button("✅ 完了", key=f"complete_{row['id']}", use_container_width=True):
-                        # 解約チェック
-                        has_cancel = row["cancellationDeadline"] and str(row["cancellationDeadline"]).strip()
-                        if has_cancel and not row["cancellationDone"]:
-                            st.session_state[f"confirm_cancel_{row['id']}"] = True
+                    st.write("")
+                    if st.button("✅ 完了", key=f"complete_{pid}", use_container_width=True):
+                        has_cancel = cancel_dl and cancel_dl not in ("", "None", "NaT")
+                        if has_cancel and not row.get("cancellation_done", False):
+                            st.session_state[f"confirm_cancel_{pid}"] = True
                         else:
-                            update_project_status(row["id"], "completed")
+                            update_project_status(pid, "completed")
                             st.session_state["celebration"] = int(row["reward"])
                             st.rerun()
 
-                    # 解約確認ダイアログ
-                    if st.session_state.get(f"confirm_cancel_{row['id']}", False):
-                        st.warning(f"⚠️ {row['cancellationTarget']}の解約はお済みですか？")
+                    if st.session_state.get(f"confirm_cancel_{pid}", False):
+                        st.warning(f"⚠️ {row.get('cancellation_target', '')}の解約はお済みですか？")
                         c1, c2 = st.columns(2)
                         with c1:
-                            if st.button("解約済み", key=f"cancel_done_{row['id']}"):
-                                update_cancellation_done(row["id"])
-                                update_project_status(row["id"], "completed")
-                                del st.session_state[f"confirm_cancel_{row['id']}"]
+                            if st.button("解約済み", key=f"cancel_done_{pid}"):
+                                update_cancellation_done(pid)
+                                update_project_status(pid, "completed")
+                                del st.session_state[f"confirm_cancel_{pid}"]
                                 st.session_state["celebration"] = int(row["reward"])
                                 st.rerun()
                         with c2:
-                            if st.button("まだ", key=f"cancel_later_{row['id']}"):
-                                update_project_status(row["id"], "completed")
-                                del st.session_state[f"confirm_cancel_{row['id']}"]
+                            if st.button("まだ", key=f"cancel_later_{pid}"):
+                                update_project_status(pid, "completed")
+                                del st.session_state[f"confirm_cancel_{pid}"]
                                 st.session_state["celebration"] = int(row["reward"])
                                 st.rerun()
 
-                    # キャンセルボタン
-                    if st.button("❌ キャンセル", key=f"cancel_{row['id']}", use_container_width=True):
-                        st.session_state[f"confirm_project_cancel_{row['id']}"] = True
+                    if st.button("❌ キャンセル", key=f"cancel_{pid}", use_container_width=True):
+                        st.session_state[f"confirm_project_cancel_{pid}"] = True
 
-                    if st.session_state.get(f"confirm_project_cancel_{row['id']}", False):
+                    if st.session_state.get(f"confirm_project_cancel_{pid}", False):
                         st.warning("本当にキャンセルしますか？")
-                        if st.button("はい、キャンセル", key=f"yes_cancel_{row['id']}"):
-                            update_project_status(row["id"], "cancelled")
-                            del st.session_state[f"confirm_project_cancel_{row['id']}"]
+                        if st.button("はい、キャンセル", key=f"yes_cancel_{pid}"):
+                            update_project_status(pid, "cancelled")
+                            del st.session_state[f"confirm_project_cancel_{pid}"]
                             st.rerun()
 
                 st.markdown('</div>', unsafe_allow_html=True)
-                st.markdown("")  # スペース
+                st.markdown("")
 
     # 祝福演出
     if st.session_state.get("celebration"):
@@ -366,7 +325,6 @@ with tab2:
         submitted = st.form_submit_button("📝 登録する", use_container_width=True, type="primary")
 
         if submitted:
-            # バリデーション
             errors = []
             if not title.strip():
                 errors.append("案件名を入力してください")
@@ -384,14 +342,13 @@ with tab2:
                     st.error(f"❌ {err}")
             else:
                 project_data = {
-                    "id": f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{hash(title) % 10000:04d}",
                     "title": title.strip(),
-                    "startDate": start_date.strftime("%Y-%m-%d"),
-                    "midReportDate": mid_date.strftime("%Y-%m-%d"),
-                    "endDate": end_date.strftime("%Y-%m-%d"),
+                    "startDate": start_date.isoformat(),
+                    "midReportDate": mid_date.isoformat(),
+                    "endDate": end_date.isoformat(),
                     "reward": reward,
-                    "cancellationDeadline": cancel_deadline.strftime("%Y-%m-%d") if cancel_deadline else "",
-                    "cancellationTarget": cancel_target.strip(),
+                    "cancellationDeadline": cancel_deadline.isoformat() if cancel_deadline else None,
+                    "cancellationTarget": cancel_target.strip() if cancel_target else None,
                 }
                 try:
                     add_project(username, project_data)
@@ -424,10 +381,9 @@ with tab3:
         </div>
         """, unsafe_allow_html=True)
     else:
-        # 月別報酬集計（過去6ヶ月）
         completed = completed.copy()
-        completed["endDateParsed"] = pd.to_datetime(completed["endDate"], errors="coerce")
-        completed = completed.dropna(subset=["endDateParsed"])
+        completed["end_date_parsed"] = pd.to_datetime(completed["end_date"], errors="coerce")
+        completed = completed.dropna(subset=["end_date_parsed"])
 
         today_dt = datetime.now()
         months = []
@@ -438,41 +394,26 @@ with tab3:
         monthly_data = []
         for m in months:
             year, month_num = m.split("-")
-            mask = (completed["endDateParsed"].dt.year == int(year)) & \
-                   (completed["endDateParsed"].dt.month == int(month_num))
+            mask = (completed["end_date_parsed"].dt.year == int(year)) & \
+                   (completed["end_date_parsed"].dt.month == int(month_num))
             total = completed.loc[mask, "reward"].sum()
-            monthly_data.append({
-                "月": f"{int(month_num)}月",
-                "報酬合計": int(total),
-            })
+            monthly_data.append({"月": f"{int(month_num)}月", "報酬合計": int(total)})
 
         chart_df = pd.DataFrame(monthly_data)
 
-        # 棒グラフ
         fig = px.bar(
-            chart_df,
-            x="月",
-            y="報酬合計",
-            text="報酬合計",
+            chart_df, x="月", y="報酬合計", text="報酬合計",
             color_discrete_sequence=["#4F46E5"],
         )
-        fig.update_traces(
-            texttemplate="¥%{text:,.0f}",
-            textposition="outside",
-        )
+        fig.update_traces(texttemplate="¥%{text:,.0f}", textposition="outside")
         fig.update_layout(
-            yaxis_title="報酬（円）",
-            xaxis_title="",
-            plot_bgcolor="white",
-            height=400,
-            margin=dict(t=20),
+            yaxis_title="報酬（円）", xaxis_title="",
+            plot_bgcolor="white", height=400, margin=dict(t=20),
         )
         st.plotly_chart(fig, use_container_width=True)
 
-        # サマリーカード
         st.markdown("---")
         c1, c2, c3 = st.columns(3)
-
         total_count = len(completed)
         total_reward = int(completed["reward"].sum())
         avg_reward = int(total_reward / total_count) if total_count > 0 else 0
@@ -485,7 +426,6 @@ with tab3:
                 <div>件</div>
             </div>
             """, unsafe_allow_html=True)
-
         with c2:
             st.markdown(f"""
             <div class="stat-card">
@@ -494,7 +434,6 @@ with tab3:
                 <div>円</div>
             </div>
             """, unsafe_allow_html=True)
-
         with c3:
             st.markdown(f"""
             <div class="stat-card">
